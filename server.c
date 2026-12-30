@@ -62,6 +62,8 @@ int setup_server() {
         return -1;
     }
 
+    printf("server listening at port %s...\n", PORT);
+
     return sockfd;
 }
 

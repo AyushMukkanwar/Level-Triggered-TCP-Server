@@ -23,8 +23,15 @@ struct client_data {
     int fd;
     size_t position;
     size_t out_pos;
+    bool want_read;
     bool want_write;
 };
+
+static const char *msg =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "\r\n"
+            "ok";
 
 int setup_server() {
     struct addrinfo hints, *res;
@@ -79,6 +86,30 @@ int setup_server() {
     return sockfd;
 }
 
+
+void activate_input(struct client_data *data, int epfd) {
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    if(data->want_write) ev.events |= EPOLLOUT;
+    ev.data.ptr = data;
+
+    if (epoll_ctl(epfd, EPOLL_CTL_MOD, data->fd, &ev) == -1) {
+        perror("epoll_ctl mod client error:");
+    } else {
+        data->want_read = true;
+    }
+}
+
+bool is_out_buff_full(struct client_data *data) {
+    return data->out_pos + strlen(msg) > MAX_BUF;
+}
+
+void check_input(struct client_data *data, int epfd) {
+    if(!is_out_buff_full(data) && !data->want_read) {
+        activate_input(data, epfd);
+    }
+}
+
 void remove_client(struct client_data* data, int epfd) {
     if (epoll_ctl(epfd, EPOLL_CTL_DEL, data->fd, NULL) == -1) {
         perror("epoll_ctl del client_fd error:");
@@ -90,11 +121,12 @@ void remove_client(struct client_data* data, int epfd) {
     free(data);
 }
 
-void append_reply(struct client_data *data, const char* msg) {
+void append_reply(struct client_data *data) {
     size_t msg_len = strlen(msg);
     if(msg_len <= MAX_BUF - data->out_pos) {
         memmove(data->out_buf + data->out_pos, msg, msg_len);
         data->out_pos += msg_len;
+        return;
     }
 }
 
@@ -113,38 +145,75 @@ int flush_output(struct client_data *data, int epfd) {
 
             if(!data->want_write) {
                 struct epoll_event ev;
-                ev.events = EPOLLIN | EPOLLOUT;
+                ev.events = EPOLLOUT;
+                if(data->want_read) ev.events |= EPOLLIN;
                 ev.data.ptr = data;
-                data->want_write = true;
-
 
                 if (epoll_ctl(epfd, EPOLL_CTL_MOD, data->fd, &ev) == -1) {
                     perror("epoll_ctl mod client error:");
+                } else {
+                    data->want_write = true;
                 }
             }
 
-            return 1;
+            return 0;
         }
         memmove(data->out_buf, data->out_buf + n, data->out_pos - n);
         data->out_pos -= n;
     }
 
+    // remove EPOLLOUT once out_buf is totally flushed
     if(data->want_write) {
-        data->want_write = false;
         struct epoll_event ev;
         ev.events = EPOLLIN;
         ev.data.ptr = data;
-        if(epoll_ctl(epfd, EPOLL_CTL_MOD, data->fd, &ev) == -1) {
+        if (epoll_ctl(epfd, EPOLL_CTL_MOD, data->fd, &ev) == -1) {
             perror("epoll_ctl mod client error:");
+        } else {
+            data->want_write = false;
+            data->want_read = true;
         }
     }
 
     return 1;
 }
 
-int reply(struct client_data *data, int epfd, const char* msg) {
-    append_reply(data, msg);
-    return flush_output(data, epfd);
+int process_req(struct client_data *data, int epfd) {
+    char* needle = "\r\n\r\n";
+    const size_t needle_len = 4;
+    char* rq_end = memmem(data->msg, data->position, needle, needle_len);
+
+    while(rq_end) {
+        if(is_out_buff_full(data)) {
+            if(data->want_read) {
+                struct epoll_event ev;
+                ev.events = EPOLLOUT;
+                ev.data.ptr = data;
+                if (epoll_ctl(epfd, EPOLL_CTL_MOD, data->fd, &ev) == -1) {
+                    perror("epoll_ctl mod client error:");
+                } else {
+                    data->want_read = false;
+                    data->want_write = true;
+                }
+            }
+            break;
+        }
+
+        size_t offset = rq_end - data->msg;
+        memmove(data->msg, rq_end + needle_len, data->position - (offset + needle_len));
+        data->position = data->position - (offset + needle_len);
+
+        append_reply(data);
+        int n = flush_output(data, epfd);
+        if(n == -1) {
+            remove_client(data, epfd);
+            return -1;
+        }
+
+        rq_end = memmem(data->msg, data->position, needle, needle_len);
+    }
+
+    return 1;
 }
 
 int main() {
@@ -193,6 +262,9 @@ int main() {
                 int client_fd = accept4(server_fd, (struct sockaddr *)&addr,&addr_size, SOCK_NONBLOCK);
 
                 if(client_fd == -1) {
+                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                        perror("accept4");
+                    }
                     continue;
                 }
 
@@ -207,6 +279,7 @@ int main() {
                 data->fd = client_fd;
                 data->msg = malloc(MAX_BUF);
                 data->out_buf = malloc(MAX_BUF);
+                data->want_read = true;
                 data->want_write = false;
 
                 if(!data->msg) {
@@ -251,8 +324,13 @@ int main() {
                 struct client_data* data = evlist[i].data.ptr;
                 remove_client(data, epfd);
             } else if(evlist[i].events & EPOLLOUT) {
-                if(flush_output(evlist[i].data.ptr, epfd) == -1) {
+                struct client_data *data = evlist[i].data.ptr;
+                int n = flush_output(data, epfd);
+                if(n == -1) {
                     remove_client(evlist[i].data.ptr, epfd);
+                } else if (n == 1){
+                    int p = process_req(evlist[i].data.ptr, epfd);
+                    if(p != -1) check_input(data, epfd);
                 }
             } else {
                 // client Input
@@ -262,30 +340,7 @@ int main() {
 
                 if (bytes_read > 0) {
                     data->position += bytes_read;
-
-                    char* needle = "\r\n\r\n";
-                    const size_t needle_len = 4;
-                    char* rq_end = memmem(data->msg, data->position, needle, needle_len);
-
-                    while(rq_end) {
-                        size_t offset = rq_end - data->msg;
-                        memmove(data->msg, rq_end + needle_len, data->position - (offset + needle_len));
-                        data->position = data->position - (offset + needle_len);
-
-                        const char *msg =
-                            "HTTP/1.1 200 OK\r\n"
-                            "Content-Length: 2\r\n"
-                            "\r\n"
-                            "ok";
-
-                        if(reply(evlist[i].data.ptr, epfd, msg) == -1) {
-                            remove_client(data, epfd);
-                            break;
-                        }
-
-                        rq_end = memmem(data->msg, data->position, needle, needle_len);
-                    }
-
+                    process_req(data, epfd);
                 } else if (bytes_read == 0) {
                     if(data->position == MAX_BUF) {
                         printf("Request too large\n");

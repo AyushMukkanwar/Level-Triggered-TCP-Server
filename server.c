@@ -178,6 +178,18 @@ int flush_output(struct client_data *data, int epfd) {
     return 1;
 }
 
+void activate_output_only(struct client_data *data, int epfd) {
+    struct epoll_event ev;
+    ev.events = EPOLLOUT;
+    ev.data.ptr = data;
+    if (epoll_ctl(epfd, EPOLL_CTL_MOD, data->fd, &ev) == -1) {
+        perror("epoll_ctl mod client error:");
+    } else {
+        data->want_read = false;
+        data->want_write = true;
+    }
+}
+
 int process_req(struct client_data *data, int epfd) {
     char* needle = "\r\n\r\n";
     const size_t needle_len = 4;
@@ -185,18 +197,15 @@ int process_req(struct client_data *data, int epfd) {
 
     while(rq_end) {
         if(is_out_buff_full(data)) {
-            if(data->want_read) {
-                struct epoll_event ev;
-                ev.events = EPOLLOUT;
-                ev.data.ptr = data;
-                if (epoll_ctl(epfd, EPOLL_CTL_MOD, data->fd, &ev) == -1) {
-                    perror("epoll_ctl mod client error:");
-                } else {
-                    data->want_read = false;
-                    data->want_write = true;
-                }
+            int n = flush_output(data, epfd);
+            if(n == -1) {
+                remove_client(data, epfd);
+                return -1;
             }
-            break;
+            if(n == 0 && data->want_read) {
+                activate_output_only(data, epfd);
+                return 0;
+            }
         }
 
         size_t offset = rq_end - data->msg;
@@ -204,13 +213,14 @@ int process_req(struct client_data *data, int epfd) {
         data->position = data->position - (offset + needle_len);
 
         append_reply(data);
-        int n = flush_output(data, epfd);
-        if(n == -1) {
-            remove_client(data, epfd);
-            return -1;
-        }
-
+        
         rq_end = memmem(data->msg, data->position, needle, needle_len);
+    }
+
+    int n = flush_output(data, epfd);
+    if(n == -1) {
+        remove_client(data, epfd);
+        return -1;
     }
 
     return 1;
@@ -330,7 +340,7 @@ int main() {
                     remove_client(evlist[i].data.ptr, epfd);
                 } else if (n == 1){
                     int p = process_req(evlist[i].data.ptr, epfd);
-                    if(p != -1) check_input(data, epfd);
+                    if(p == 1) check_input(data, epfd);
                 }
             } else {
                 // client Input

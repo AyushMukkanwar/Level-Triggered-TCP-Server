@@ -33,6 +33,8 @@ static const char *msg =
             "\r\n"
             "ok";
 
+static bool can_accept = true;
+
 int setup_server() {
     struct addrinfo hints, *res;
     int sockfd;
@@ -110,12 +112,25 @@ void check_input(struct client_data *data, int epfd) {
     }
 }
 
-void remove_client(struct client_data* data, int epfd) {
+void remove_client(struct client_data* data, int epfd, int *server_fd) {
     if (epoll_ctl(epfd, EPOLL_CTL_DEL, data->fd, NULL) == -1) {
         perror("epoll_ctl del client_fd error:");
     }
 
+    struct epoll_event ev;
+    ev.events = EPOLLIN;
+    ev.data.ptr = server_fd;
+
     close(data->fd);
+
+    if(!can_accept) {
+        if (epoll_ctl(epfd, EPOLL_CTL_ADD, *server_fd, &ev) == -1) {
+            perror("epoll_ctl add server_fd error:");
+        } else {
+            can_accept = true;
+        }
+    }
+
     free(data->msg);
     free(data->out_buf);
     free(data);
@@ -190,7 +205,7 @@ void activate_output_only(struct client_data *data, int epfd) {
     }
 }
 
-int process_req(struct client_data *data, int epfd) {
+int process_req(struct client_data *data, int epfd, int *server_fd) {
     char* needle = "\r\n\r\n";
     const size_t needle_len = 4;
     char* rq_end = memmem(data->msg, data->position, needle, needle_len);
@@ -199,7 +214,7 @@ int process_req(struct client_data *data, int epfd) {
         if(is_out_buff_full(data)) {
             int n = flush_output(data, epfd);
             if(n == -1) {
-                remove_client(data, epfd);
+                remove_client(data, epfd, server_fd);
                 return -1;
             }
             if(n == 0 && data->want_read) {
@@ -219,7 +234,7 @@ int process_req(struct client_data *data, int epfd) {
 
     int n = flush_output(data, epfd);
     if(n == -1) {
-        remove_client(data, epfd);
+        remove_client(data, epfd, server_fd);
         return -1;
     }
 
@@ -274,6 +289,14 @@ int main() {
                 if(client_fd == -1) {
                     if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                         perror("accept4");
+
+                        if(errno == EMFILE || errno == ENFILE) {
+                            if (epoll_ctl(epfd, EPOLL_CTL_DEL, server_fd, NULL) == -1) {
+                                perror("epoll_ctl del server_fd error:");
+                            } else {
+                                can_accept = false;
+                            }
+                        }
                     }
                     continue;
                 }
@@ -332,14 +355,14 @@ int main() {
 
             } else if(evlist[i].events & (EPOLLERR | EPOLLHUP)) {
                 struct client_data* data = evlist[i].data.ptr;
-                remove_client(data, epfd);
+                remove_client(data, epfd, &server_fd);
             } else if(evlist[i].events & EPOLLOUT) {
                 struct client_data *data = evlist[i].data.ptr;
                 int n = flush_output(data, epfd);
                 if(n == -1) {
-                    remove_client(evlist[i].data.ptr, epfd);
+                    remove_client(evlist[i].data.ptr, epfd, &server_fd);
                 } else if (n == 1){
-                    int p = process_req(evlist[i].data.ptr, epfd);
+                    int p = process_req(evlist[i].data.ptr, epfd, &server_fd);
                     if(p == 1) check_input(data, epfd);
                 }
             } else {
@@ -350,15 +373,15 @@ int main() {
 
                 if (bytes_read > 0) {
                     data->position += bytes_read;
-                    process_req(data, epfd);
+                    process_req(data, epfd, &server_fd);
                 } else if (bytes_read == 0) {
                     if(data->position == MAX_BUF) {
                         printf("Request too large\n");
                     }
-                    remove_client(data, epfd);
+                    remove_client(data, epfd, &server_fd);
                 } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
                     perror("recv");
-                    remove_client(data, epfd);
+                    remove_client(data, epfd, &server_fd);
                 }
             }
         }
